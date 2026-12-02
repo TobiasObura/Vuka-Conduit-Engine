@@ -34,7 +34,7 @@ float pools.
 
 ## Stack
 
-- Python 3.11, Flask (USSD backend), Streamlit + pandas + plotly (treasury dashboard),
+- Python 3.11, Flask (USSD backend), pytest (tests), Streamlit + pandas + plotly (treasury dashboard),
   `cryptography` (Fernet encryption at rest)
 - **Gemini AI** via Replit AI Integrations proxy (`AI_INTEGRATIONS_GEMINI_BASE_URL` +
   `AI_INTEGRATIONS_GEMINI_API_KEY`) — four modules: 6-language USSD translation, async
@@ -58,7 +58,8 @@ _None recorded yet._
 ## Pointers
 
 - Architecture decisions and gotchas → `ARCHITECTURE.md`
-- Go-live readiness → `GO_LIVE_CHECKLIST.md`
+- Go-live readiness → `GO_LIVE_CHECKLIST.docx`
+- Tests → `cd services/ussd-backend && python3 -m pytest tests` (money-flow / webhook safety)
 - All required/optional env vars → `.env.example` in each service directory
 - Workspace structure (pnpm monorepo conventions) → `pnpm-workspace` skill (does not apply
   to the Python services in `services/`)

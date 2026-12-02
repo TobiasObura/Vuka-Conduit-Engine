@@ -7,6 +7,7 @@ pretends a push was sent.
 import base64
 import datetime
 import logging
+import math
 
 import requests
 
@@ -80,7 +81,7 @@ def trigger_collection(tx_id: str, phone_number: str, amount: float) -> dict:
                 "Password": password,
                 "Timestamp": timestamp,
                 "TransactionType": "CustomerPayBillOnline",
-                "Amount": int(amount),
+                "Amount": math.ceil(amount),  # round UP -- never under-collect
                 "PartyA": phone_number,
                 "PartyB": config.DARAJA_SHORTCODE,
                 "PhoneNumber": phone_number,
@@ -103,19 +104,16 @@ def trigger_collection(tx_id: str, phone_number: str, amount: float) -> dict:
         return {"status": "failed", "method": "daraja", "reference": None, "simulated": False}
 
 
-def refund_via_b2c(tx_id: str, phone_number: str, amount: float) -> dict:
-    """Daraja B2C reversal -- used when a collected transaction can't proceed to
-    payout (e.g. rate lock expired before dispatch) and the money needs to go
-    back to the sender. Unlike Onafriq, this is a real, callable API rather than
-    a manual dashboard operation -- see ARCHITECTURE.md gotchas."""
-    import os
-
-    initiator = os.environ.get("DARAJA_INITIATOR_NAME")
-    security_credential = os.environ.get("DARAJA_SECURITY_CREDENTIAL")
-
-    if not (config.DARAJA_CONFIGURED and initiator and security_credential):
-        logger.info("mpesa: SIMULATED B2C refund of %s KES to %s for tx %s", amount, phone_number, tx_id)
-        return {"status": "confirmed", "simulated": True, "reference": f"SIM-B2C-REFUND-{tx_id[:8]}"}
+def _b2c(tx_id: str, phone_number: str, amount: float, command_id: str, remarks: str,
+         occasion: str) -> dict:
+    """Shared Daraja B2C call (paybill -> customer/merchant wallet). Results arrive
+    asynchronously at DARAJA_B2C_RESULT_URL (main.py:mpesa_b2c_result), matched by
+    the ConversationID returned here -- the same server-side state-machine trust
+    model as the STK callback, since Daraja result callbacks are unsigned too."""
+    if not config.DARAJA_B2C_CONFIGURED:
+        logger.info("mpesa: SIMULATED B2C %s of %s KES for tx %s", command_id, amount, tx_id)
+        return {"status": "confirmed", "simulated": True, "method": "simulated",
+                "reference": f"SIM-B2C-{tx_id[:8]}"}
 
     try:
         token = _get_access_token()
@@ -123,24 +121,43 @@ def refund_via_b2c(tx_id: str, phone_number: str, amount: float) -> dict:
             f"{_base_url()}/mpesa/b2c/v1/paymentrequest",
             headers={"Authorization": f"Bearer {token}"},
             json={
-                "InitiatorName": initiator,
-                "SecurityCredential": security_credential,
-                "CommandID": "BusinessPayment",
-                "Amount": int(amount),
+                "InitiatorName": config.DARAJA_INITIATOR_NAME,
+                "SecurityCredential": config.DARAJA_SECURITY_CREDENTIAL,
+                "CommandID": command_id,
+                "Amount": int(round(amount)),
                 "PartyA": config.DARAJA_SHORTCODE,
                 "PartyB": phone_number,
-                "Remarks": f"Vuka refund - rate lock expired - {tx_id[:12]}",
-                "QueueTimeOutURL": config.DARAJA_CALLBACK_URL,
-                "ResultURL": config.DARAJA_CALLBACK_URL,
-                "Occasion": "VukaRefund",
+                "Remarks": remarks,
+                "QueueTimeOutURL": config.DARAJA_B2C_RESULT_URL,
+                "ResultURL": config.DARAJA_B2C_RESULT_URL,
+                "Occasion": occasion,
             },
             timeout=15,
         )
         resp.raise_for_status()
-        return {"status": "pending", "simulated": False, "raw": resp.json()}
-    except requests.RequestException:
-        logger.exception("mpesa: B2C refund failed for tx %s -- needs manual follow-up", tx_id)
-        return {"status": "failed", "simulated": False}
+        data = resp.json()
+        return {"status": "pending", "simulated": False, "method": "daraja_b2c",
+                "reference": data.get("ConversationID"), "raw": data}
+    except (requests.RequestException, ValueError):
+        logger.exception("mpesa: B2C %s failed for tx %s -- needs manual follow-up", command_id, tx_id)
+        return {"status": "failed", "simulated": False, "method": "daraja_b2c", "reference": None}
+
+
+def refund_via_b2c(tx_id: str, phone_number: str, amount: float) -> dict:
+    """Daraja B2C reversal -- used when a collected transaction can't proceed to
+    payout (e.g. rate lock expired before dispatch) and the money needs to go
+    back to the sender. Unlike Onafriq, this is a real, callable API rather than
+    a manual dashboard operation -- see ARCHITECTURE.md gotchas."""
+    return _b2c(tx_id, phone_number, amount, "BusinessPayment",
+                f"Vuka refund - rate lock expired - {tx_id[:12]}", "VukaRefund")
+
+
+def pay_merchant(tx_id: str, merchant_phone: str, amount: float) -> dict:
+    """Merchant Payment's settlement leg for Kenyan merchants: pays the merchant's
+    M-Pesa number from the Vuka paybill. Without this, Merchant Payment only ever
+    collected from the sender and the merchant was never paid."""
+    return _b2c(tx_id, merchant_phone, amount, "BusinessPayment",
+                f"Vuka merchant payment - {tx_id[:12]}", "VukaMerchant")
 
 
 def fund_settlement(amount: float, currency: str = "KES") -> dict:
@@ -150,8 +167,8 @@ def fund_settlement(amount: float, currency: str = "KES") -> dict:
     turning this on -- see replit.md."""
     import os
 
-    initiator = os.environ.get("DARAJA_INITIATOR_NAME")
-    security_credential = os.environ.get("DARAJA_SECURITY_CREDENTIAL")
+    initiator = config.DARAJA_INITIATOR_NAME
+    security_credential = config.DARAJA_SECURITY_CREDENTIAL
     settlement_shortcode = os.environ.get("BANK_SETTLEMENT_SHORTCODE")
 
     if not (config.DARAJA_CONFIGURED and initiator and security_credential and settlement_shortcode):
@@ -174,8 +191,8 @@ def fund_settlement(amount: float, currency: str = "KES") -> dict:
                 "PartyB": settlement_shortcode,
                 "AccountReference": "VukaSettlement",
                 "Remarks": "Vuka funded settlement",
-                "QueueTimeOutURL": config.DARAJA_CALLBACK_URL,
-                "ResultURL": config.DARAJA_CALLBACK_URL,
+                "QueueTimeOutURL": config.DARAJA_B2C_RESULT_URL,
+                "ResultURL": config.DARAJA_B2C_RESULT_URL,
             },
             timeout=15,
         )

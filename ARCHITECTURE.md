@@ -29,7 +29,7 @@ gateway) are wired for real credentials via env vars but explicitly fall back to
 Vuka's payout layer has two tiers (see `bank_adapters.py`):
 
 **Tier 1 — ThunesPayoutAdapter (primary, all corridors)**
-When `THUNES_API_KEY` + `THUNES_API_SECRET` + `THUNES_PAYER_ID` are set,
+When `THUNES_API_KEY` + `THUNES_API_SECRET` + `THUNES_API_BASE_URL` are set,
 `BankAdapterFactory.get_adapter()` returns a single `ThunesPayoutAdapter` for every corridor.
 It calls the Thunes Money Transfer API v2 directly — no intermediary bank plugin gateway.
 One Thunes account covers Uganda (UGX/MTN MoMo), Tanzania (TZS/Vodacom M-Pesa),
@@ -38,10 +38,12 @@ corridors. `THUNES_SERVICE_ID_<CORRIDOR>` env vars (assigned by Thunes during on
 identify the exact wallet-provider service per destination; until set, that corridor
 simulates.
 
-Payout is async: Thunes returns `CREATED` immediately; status updates arrive via
-`POST /ussd/webhook/thunes-callback` as the transfer progresses to `EXECUTED` (success)
-or `DECLINED`/`CANCELLED`/`ERROR` (failure). Float is restored and the sender is notified
-on terminal failures.
+Payout is async (quotation -> transaction -> confirm, Money Transfer API v2). Thunes
+POSTs the transaction to `POST /ussd/webhook/thunes-callback` on status changes; that
+callback is **unsigned**, so Vuka ignores the posted status and re-reads the transaction
+from Thunes (`thunes_payout.get_transaction_status`). Status class 7 (COMPLETED) is
+success; CANCELLED / DECLINED / REJECTED / REVERSED are failures. Float is restored once
+on a terminal failure.
 
 The recipient always receives the exact `receive_amount` quoted at the USSD confirmation
 screen (`destination.amount` is pinned). Thunes deducts the corresponding source amount
@@ -114,10 +116,11 @@ Credentials needed for Thunes collection (all from Thunes Portal):
 - `THUNES_API_KEY`, `THUNES_API_SECRET` — shared with Money Transfer API
 - `THUNES_MERCHANT_ID` — the Accept API merchant identifier (distinct from `THUNES_PAYER_ID`)
 
-Collection webhook: `POST /ussd/webhook/thunes-collection-callback`. Thunes POSTs status
-updates as the payment-order progresses. Terminal states: `Settled` → confirm collection
-and dispatch payout; `Failed`/`Declined`/`Cancelled`/`Expired` → fail collection. The
-intermediate `Authorized` state (USSD prompt sent, awaiting sender approval) is logged only.
+Collection webhook: `POST /ussd/webhook/thunes-collection-callback`. Per Thunes' docs the
+notification is only a **ping** (no transaction data), so the handler re-reads each pending
+payment order (`thunes_collection.get_payment_order`) and acts on that: Charged/Settled →
+confirm collection and dispatch payout; Failed/Declined/Cancelled/Expired → fail collection;
+anything else (e.g. Authorized) → wait. Confirm the full status enumeration at onboarding.
 
 **Onafriq hub** remains as Tier 3 fallback and is still worth configuring for corridors
 where Thunes Accept is not yet commercially available. Onafriq does not have a native
@@ -229,7 +232,45 @@ retroactive backfill.
 
 ---
 
+## Webhook security
+
+Every callback route is safe to expose publicly. None trusts its request body on its own:
+
+| Route | Provider signs it? | How Vuka verifies |
+|---|---|---|
+| `thunes-callback` | No | Re-reads the transaction from Thunes' API with our credentials |
+| `thunes-collection-callback` | No (and it's only a ping) | Re-reads each pending payment order from Thunes; checks amount |
+| `mpesa-callback` | No | CheckoutRequestID must match a row parked in pending Daraja collection; paid amount must cover the debit |
+| `mpesa-b2c-result` | No | ConversationID must match a pending Daraja B2C payout |
+| `bank-callback` | Yes (Vuka's own protocol) | `X-Vuka-Signature` HMAC with that corridor's signing secret |
+| `onafriq-callback`, `momo-callback` | Expected | `X-Vuka-Webhook-Signature` HMAC; **401 while the secret is unset** |
+
+On top of that, every money-moving state change is an atomic compare-and-set
+(`ledger.transition_transaction`): only the first caller can confirm a collection, claim a
+transaction for payout (`complete_transfer`), or resolve a payout. A replayed or duplicated
+callback is a no-op. (Before this, any POST of `{"external_id": <tx>, "status": "Settled"}`
+dispatched another payout -- verified against the original code.)
+
+`services/ussd-backend/tests/` covers all of the above: `cd services/ussd-backend && python3 -m pytest tests`.
+
+### Merchant Payment settlement
+Merchant Payment used to collect from the sender and mark itself complete without ever
+paying the merchant. It now settles: Kenyan merchants via Daraja B2C from the Vuka paybill
+(`mpesa_collection.pay_merchant`); other origin countries are parked as
+`awaiting_merchant_settlement` and shown on the dashboard for a manual payout + reference.
+
+### Dashboard login
+The dashboard can change live margins and clear AML flags, so it is behind a login
+(`VUKA_DASHBOARD_USERS`, SHA-256 password hashes) and refuses to open when no users are
+configured. The signed-in identity is what's recorded as `resolved_by`.
+
+---
+
 ## Gotchas
+
+- **Network codes are digits.** Africa's Talking sends `networkCode` as `63902`; the
+  `network_profiles.py` table is keyed `639-02`. `lookup()` normalises the two -- before
+  that fix, no carrier ever matched (every sender defaulted to Kenya and Daraja was never used).
 
 - **Both workflows required.** Both the Python workflow and its proxy-shim artifact workflow
   must be running together, or the service will be unreachable from outside despite the
@@ -322,7 +363,9 @@ routes automatically.
 Onafriq publishes no rate card. Pricing is bespoke per volume tier, market, and integration
 scope. The Daraja direct path (Safaricom Kenya) has effectively no per-transaction API fee
 to Vuka — Onafriq costs for all non-Safaricom corridors are the unknown that determines
-whether Vuka's 2% fee model works. Before signing:
+whether Vuka's fee model works. (The code's defaults are 1.5% Vuka margin + 1.5% partner
+allowance ≈ 3% total -- `DEFAULT_VUKA_MARGIN_BPS` / `PARTNER_FEE_BPS` -- not the 2% this
+section originally assumed.) Before signing:
 
 1. Get per-country, per-MNO quotes — not a blended rate
 2. Model Vuka's margin at P50 and P90 transaction sizes per corridor
@@ -449,7 +492,9 @@ Questions 2 (Accept API) and 3 (USDC settlement) from the pre-commercial checkli
 | Thunes Portal account + compliance review | Vuka | No API credentials issued |
 | API key + secret + payer ID | Thunes → Vuka | `SIMULATION_MODE_THUNES` stays True (payout) |
 | Merchant ID (Accept API) | Thunes → Vuka | `SIMULATION_MODE_THUNES_COLLECTION` stays True |
-| Service IDs per corridor (4×) | Thunes → Vuka | Per-corridor payout stays simulated |
+| API hosts (pre-prod + prod) | Thunes → Vuka | `THUNES_API_BASE_URL` / `THUNES_ACCEPT_BASE_URL` unset → simulated |
+| Payer IDs per corridor | Thunes → Vuka | That corridor's payout fails with "missing THUNES_PAYER_ID_<C>" |
+| Required sender/beneficiary fields per payer | Thunes → Vuka | Payer may reject: USSD flow collects no sender name today |
 | Account ID (USDC treasury) | Thunes → Vuka | `fetch_thunes_usdc_balance()` stays simulated |
 | `THUNES_CALLBACK_URL` reachable externally | Vuka (proxy shim running) | Async payout confirmations never arrive |
 | `THUNES_COLLECTION_CALLBACK_URL` reachable | Vuka (proxy shim running) | Async collection confirmations never arrive |

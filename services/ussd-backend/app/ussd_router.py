@@ -530,15 +530,39 @@ def _dispatch_collection(sess: dict, phone_number: str, network_code: str) -> tu
     return _end("Please complete the payment prompt on your phone to finish this transfer.")
 
 
+def _origin_corridor_for(tx: dict):
+    """Origin isn't stored on the row; it's the base corridor whose currency the
+    sender paid in (origins are only ever the 5 base corridors)."""
+    for corridor in ("KENYA", "UGANDA", "TANZANIA", "RWANDA", "GHANA"):
+        if config.CORRIDORS[corridor]["currency"] == tx.get("send_currency"):
+            return corridor
+    return None
+
+
 def complete_transfer(tx_id: str):
     """Shared choke point for both the sync (simulated) and async (webhook-driven)
     collection-confirmed paths. Holds the rate-lock check + float-reserve +
-    payout-dispatch logic."""
+    payout-dispatch logic.
+
+    IDEMPOTENT: the first caller atomically moves the row out of
+    awaiting_collection; any later caller (a replayed or duplicated provider
+    callback, a second worker) loses that race and returns without touching
+    float or dispatching anything. Without this, every repeated "paid"
+    callback dispatched another payout."""
     from . import bank_adapters
 
     tx = ledger.get_transaction(tx_id)
     if not tx:
         logger.error("complete_transfer: unknown transaction %s", tx_id)
+        return
+
+    if not ledger.transition_transaction(
+        tx_id, "status", (ledger.STATUS_AWAITING_COLLECTION,), status=ledger.STATUS_COLLECTED
+    ):
+        logger.warning(
+            "complete_transfer: %s is in status '%s', not awaiting_collection -- ignoring "
+            "(duplicate/replayed confirmation)", tx_id, tx.get("status"),
+        )
         return
 
     if ledger.has_open_high_severity_flag(tx_id):
@@ -548,11 +572,8 @@ def complete_transfer(tx_id: str):
         logger.warning("complete_transfer: %s held at payout due to open high-severity flag", tx_id)
         return
 
-    ledger.update_transaction(tx_id, status=ledger.STATUS_COLLECTED)
-
     if tx["transaction_type"] == "merchant_payment":
-        # No cross-border corridor/payout leg -- collection alone completes it.
-        ledger.update_transaction(tx_id, status=ledger.STATUS_COMPLETE)
+        _settle_merchant(tx)
         return
 
     corridor = tx["corridor"]
@@ -593,23 +614,56 @@ def complete_transfer(tx_id: str):
         recipient_name=tx["recipient_name"],
         payout_amount=payout_amount,
         payout_currency=payout_currency,
+        sender_phone=tx["sender_phone"],
+        origin_corridor=_origin_corridor_for(tx),
     )
+    _record_payout_result(tx_id, corridor, payout_amount, payout_result)
 
-    ledger.update_transaction(
-        tx_id,
+
+def _record_payout_result(tx_id: str, corridor: str, payout_amount: float, payout_result: dict):
+    # Only write the dispatch result if no callback has resolved the payout in
+    # the meantime (a fast provider can call back before this line runs).
+    won = ledger.transition_transaction(
+        tx_id, "payout_status", (None,),
         payout_status=payout_result["status"],
         payout_reference=payout_result.get("reference"),
         payout_simulated=int(payout_result.get("simulated", True)),
         payout_method=payout_result.get("method"),
     )
+    if not won:
+        logger.info("complete_transfer: payout for %s already resolved by callback", tx_id)
+        return
 
     if payout_result["status"] == "failed":
-        ledger.adjust_float_pool(corridor, payout_amount)  # release the reserve
+        if corridor:
+            ledger.adjust_float_pool(corridor, payout_amount)  # release the reserve
         ledger.update_transaction(tx_id, status=ledger.STATUS_FAILED)
     elif payout_result["status"] in ("dispatched", "confirmed"):
         ledger.update_transaction(tx_id, status=ledger.STATUS_COMPLETE)
-    # 'pending' payout (async bank rail) stays in STATUS_DISPATCHING_PAYOUT until
-    # a payout webhook resolves it.
+    # 'pending' payout (async rail) stays in STATUS_DISPATCHING_PAYOUT until a
+    # verified payout callback resolves it.
+
+
+def _settle_merchant(tx: dict):
+    """Merchant Payment's payout leg -- pays the merchant what the sender paid.
+    Kenya: Daraja B2C from the Vuka paybill (simulated when B2C isn't configured).
+    Other origin countries: no domestic settlement rail exists yet, so the
+    payment is parked as awaiting_merchant_settlement for a manual payout --
+    never marked complete while the merchant hasn't been paid."""
+    from . import mpesa_collection
+
+    tx_id = tx["id"]
+    if tx.get("send_currency") != "KES":
+        ledger.update_transaction(tx_id, status=ledger.STATUS_AWAITING_MERCHANT_SETTLEMENT)
+        logger.error(
+            "merchant settlement: tx %s (%s %s) has no automated settlement rail -- "
+            "pay the merchant manually and mark it complete", tx_id, tx["send_amount"], tx["send_currency"],
+        )
+        return
+
+    ledger.update_transaction(tx_id, status=ledger.STATUS_DISPATCHING_PAYOUT)
+    result = mpesa_collection.pay_merchant(tx_id, tx["recipient_phone"], tx["send_amount"])
+    _record_payout_result(tx_id, None, tx["send_amount"], result)
 
 
 def _refund_expired_rate_lock(tx: dict):
@@ -632,11 +686,11 @@ def _refund_expired_rate_lock(tx: dict):
     if tx.get("collection_method") == "daraja" and not tx.get("collection_simulated"):
         result = mpesa_collection.refund_via_b2c(tx_id, tx["sender_phone"], tx["send_amount"])
         logger.info("_refund_expired_rate_lock: Daraja B2C refund result for %s: %s", tx_id, result)
-    elif tx.get("collection_method") == "onafriq" and not tx.get("collection_simulated"):
+    elif tx.get("collection_method") in ("onafriq", "thunes_accept") and not tx.get("collection_simulated"):
         logger.error(
-            "_refund_expired_rate_lock: tx %s needs a MANUAL refund via the Onafriq dashboard -- "
-            "Onafriq has no reversal API. Sender phone: %s, amount: %s %s.",
-            tx_id, tx["sender_phone"], tx["send_amount"], tx["send_currency"],
+            "_refund_expired_rate_lock: tx %s needs a MANUAL refund via the %s dashboard -- "
+            "no automated reversal is wired for this rail. Amount: %s %s.",
+            tx_id, tx["collection_method"], tx["send_amount"], tx["send_currency"],
         )
     else:
         logger.info("_refund_expired_rate_lock: tx %s collection was simulated -- no real refund needed", tx_id)

@@ -7,9 +7,10 @@ Two connection modes:
   - get_read_conn(): opened in SQLite URI read-only mode (mode=ro). All
     transaction/float-pool/audit queries go through this. This connection
     physically cannot write, even by accident.
-  - get_write_conn(): a normal read-write connection, used ONLY for the two
+  - get_write_conn(): a normal read-write connection, used ONLY for the three
     narrow, explicit mutations the dashboard is responsible for: resolving a
-    compliance flag (Clear/Escalate) and setting a live margin override.
+    compliance flag (Clear/Escalate), setting a live margin override, and
+    recording a manual merchant settlement.
     Nothing else in this module writes.
 """
 import csv
@@ -17,7 +18,6 @@ import io
 import os
 import sqlite3
 import time
-import uuid
 from contextlib import contextmanager
 
 DB_PATH = os.environ.get(
@@ -87,7 +87,7 @@ def get_summary_stats() -> dict:
         pending_by_currency = conn.execute(
             """SELECT send_currency AS currency, COALESCE(SUM(vuka_fee), 0) AS pending
                FROM transactions
-               WHERE status IN ('awaiting_collection', 'collected', 'dispatching_payout')
+               WHERE status IN ('awaiting_collection', 'collected', 'dispatching_payout', 'awaiting_merchant_settlement')
                  AND send_currency IS NOT NULL
                GROUP BY send_currency"""
         ).fetchall()
@@ -301,4 +301,28 @@ def set_margin_bps(corridor: str, bps: float):
             "INSERT INTO settings (key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (f"margin_bps:{corridor}", str(bps)),
+        )
+
+
+def get_awaiting_merchant_settlement() -> list:
+    with get_read_conn() as conn:
+        rows = conn.execute(
+            """SELECT id, created_at, recipient_phone, recipient_name, send_amount, send_currency
+               FROM transactions WHERE status = 'awaiting_merchant_settlement'
+               ORDER BY created_at"""
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_merchant_settled(tx_id: str, payout_reference: str, settled_by: str):
+    """Second narrow write path: records a MANUAL merchant payout. Only moves a
+    row that is still awaiting_merchant_settlement, so a double-click can't
+    re-settle or touch any other transaction."""
+    with get_write_conn() as conn:
+        conn.execute(
+            """UPDATE transactions
+               SET status = 'complete', payout_status = 'confirmed', payout_method = 'manual',
+                   payout_simulated = 0, payout_reference = ?, updated_at = ?
+               WHERE id = ? AND status = 'awaiting_merchant_settlement'""",
+            (f"{payout_reference} (by {settled_by})", time.time(), tx_id),
         )
