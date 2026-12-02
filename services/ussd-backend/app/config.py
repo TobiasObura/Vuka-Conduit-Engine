@@ -31,30 +31,35 @@ CORRIDORS = {
         "currency": "KES",
         "soft_cap": 300_000,
         "thunes_service_id_env": "THUNES_SERVICE_ID_KENYA",
+        "iso3": "KEN",
     },
     "UGANDA": {
         "country": "Uganda",
         "currency": "UGX",
         "soft_cap": 3_000_000,
         "thunes_service_id_env": "THUNES_SERVICE_ID_UGANDA",
+        "iso3": "UGA",
     },
     "TANZANIA": {
         "country": "Tanzania",
         "currency": "TZS",
         "soft_cap": 2_500_000,
         "thunes_service_id_env": "THUNES_SERVICE_ID_TANZANIA",
+        "iso3": "TZA",
     },
     "RWANDA": {
         "country": "Rwanda",
         "currency": "RWF",
         "soft_cap": 1_000_000,
         "thunes_service_id_env": "THUNES_SERVICE_ID_RWANDA",
+        "iso3": "RWA",
     },
     "GHANA": {
         "country": "Ghana",
         "currency": "GHS",
         "soft_cap": 10_000,
         "thunes_service_id_env": "THUNES_SERVICE_ID_GHANA",
+        "iso3": "GHA",
     },
 }
 
@@ -99,6 +104,11 @@ for _code, _name in _XAF_COUNTRIES.items():
 # this list with their own detected origin corridor removed. Now large enough
 # (19 corridors) that the USSD destination menu is PAGINATED -- see
 # ussd_router.py's corridor selection, which mirrors the language menu pattern.
+# ISO 3166-1 alpha-3 codes (Thunes requires these on quotations/beneficiaries).
+_ISO3 = {'BENIN': 'BEN', 'BURKINA_FASO': 'BFA', 'COTE_DIVOIRE': 'CIV', 'GUINEA_BISSAU': 'GNB', 'MALI': 'MLI', 'NIGER': 'NER', 'SENEGAL': 'SEN', 'TOGO': 'TGO', 'CAMEROON': 'CMR', 'CENTRAL_AFRICAN_REPUBLIC': 'CAF', 'CHAD': 'TCD', 'CONGO_BRAZZAVILLE': 'COG', 'EQUATORIAL_GUINEA': 'GNQ', 'GABON': 'GAB'}
+for _code, _iso in _ISO3.items():
+    CORRIDORS[_code]["iso3"] = _iso
+
 ALL_CORRIDORS_ORDER = (
     ["KENYA", "UGANDA", "TANZANIA", "RWANDA", "GHANA"]
     + list(_XOF_COUNTRIES.keys())
@@ -110,8 +120,20 @@ ALL_CORRIDORS_ORDER = (
 # ---------------------------------------------------------------------------
 THUNES_API_KEY = os.environ.get("THUNES_API_KEY")
 THUNES_API_SECRET = os.environ.get("THUNES_API_SECRET")
+# Optional global default payer. Payers are really per destination wallet
+# provider, so prefer THUNES_PAYER_ID_<CORRIDOR> (see thunes_payout.payer_id_for).
 THUNES_PAYER_ID = os.environ.get("THUNES_PAYER_ID")
 THUNES_ENVIRONMENT = os.environ.get("THUNES_ENVIRONMENT", "pre-production")
+# Thunes does not publish hostnames -- they are issued per account at
+# onboarding, separately for pre-production and production. No default on
+# purpose: a guessed host could send pre-production traffic to production.
+# Money Transfer API v2 base, e.g. https://<host>/v2/money-transfer
+THUNES_API_BASE_URL = (os.environ.get("THUNES_API_BASE_URL") or "").rstrip("/") or None
+# Accept (collection) API base, e.g. https://<host>  (paths start with /v1/payment/...)
+THUNES_ACCEPT_BASE_URL = (os.environ.get("THUNES_ACCEPT_BASE_URL") or "").rstrip("/") or None
+# Currency Vuka's prefunded Thunes account is held in (quotations' source.currency).
+THUNES_SOURCE_CURRENCY = os.environ.get("THUNES_SOURCE_CURRENCY", "USD")
+THUNES_PURPOSE_OF_REMITTANCE = os.environ.get("THUNES_PURPOSE_OF_REMITTANCE", "FAMILY_SUPPORT")
 THUNES_CALLBACK_URL = os.environ.get("THUNES_CALLBACK_URL") or (
     f"https://{os.environ['REPLIT_DOMAINS'].split(',')[0]}/ussd/webhook/thunes-callback"
     if os.environ.get("REPLIT_DOMAINS")
@@ -119,7 +141,7 @@ THUNES_CALLBACK_URL = os.environ.get("THUNES_CALLBACK_URL") or (
 )
 THUNES_WEBHOOK_SECRET = os.environ.get("THUNES_WEBHOOK_SECRET")
 
-THUNES_CONFIGURED = bool(THUNES_API_KEY and THUNES_API_SECRET and THUNES_PAYER_ID)
+THUNES_CONFIGURED = bool(THUNES_API_KEY and THUNES_API_SECRET and THUNES_API_BASE_URL)
 PAYOUT_SIMULATED = not THUNES_CONFIGURED  # per-corridor bank fallback can flip this per corridor; see bank_adapters
 
 # --- Thunes Accept API (Tier 2 collection, HOST_TO_HOST USSD push) ---
@@ -130,7 +152,9 @@ THUNES_COLLECTION_CALLBACK_URL = os.environ.get("THUNES_COLLECTION_CALLBACK_URL"
     if os.environ.get("REPLIT_DOMAINS")
     else None
 )
-THUNES_ACCEPT_CONFIGURED = bool(THUNES_API_KEY and THUNES_API_SECRET and THUNES_MERCHANT_ID)
+THUNES_ACCEPT_CONFIGURED = bool(
+    THUNES_API_KEY and THUNES_API_SECRET and THUNES_MERCHANT_ID and THUNES_ACCEPT_BASE_URL
+)
 
 # --- Thunes x Circle USDC settlement (convert-on-payout) ---
 THUNES_USDC_MODE = os.environ.get("THUNES_USDC_MODE", "").lower() in ("true", "1", "yes")
@@ -158,6 +182,12 @@ ONAFRIQ_CALLBACK_URL = os.environ.get("ONAFRIQ_CALLBACK_URL") or (
     else None
 )
 ONAFRIQ_CONFIGURED = bool(ONAFRIQ_API_KEY)
+# Shared secret for verifying inbound Onafriq / MTN MoMo-direct callbacks.
+# Callbacks on those routes are REJECTED (401) while unset -- fail closed.
+# Confirm each provider's real signing scheme at onboarding; Vuka currently
+# expects hex HMAC-SHA256 of the raw request body in X-Vuka-Webhook-Signature.
+ONAFRIQ_WEBHOOK_SECRET = os.environ.get("ONAFRIQ_WEBHOOK_SECRET")
+MOMO_WEBHOOK_SECRET = os.environ.get("MOMO_WEBHOOK_SECRET")
 ONAFRIQ_SIMULATED = not ONAFRIQ_CONFIGURED
 
 # ---------------------------------------------------------------------------
@@ -185,6 +215,21 @@ AT_USERNAME = os.environ.get("AT_USERNAME")
 AT_API_KEY = os.environ.get("AT_API_KEY")
 SMS_CONFIGURED = bool(AT_USERNAME and AT_API_KEY)
 SMS_SIMULATED = not SMS_CONFIGURED
+
+# ---------------------------------------------------------------------------
+# Merchant settlement (Merchant Payment's payout leg)
+# ---------------------------------------------------------------------------
+# Kenyan merchants are paid out of the Vuka paybill via Daraja B2C. Other
+# origin countries have no domestic settlement rail wired yet -- those
+# payments are parked as awaiting_merchant_settlement for manual payout.
+DARAJA_INITIATOR_NAME = os.environ.get("DARAJA_INITIATOR_NAME")
+DARAJA_SECURITY_CREDENTIAL = os.environ.get("DARAJA_SECURITY_CREDENTIAL")
+DARAJA_B2C_RESULT_URL = os.environ.get("DARAJA_B2C_RESULT_URL") or (
+    f"https://{os.environ['REPLIT_DOMAINS'].split(',')[0]}/ussd/webhook/mpesa-b2c-result"
+    if os.environ.get("REPLIT_DOMAINS")
+    else None
+)
+DARAJA_B2C_CONFIGURED = bool(DARAJA_CONFIGURED and DARAJA_INITIATOR_NAME and DARAJA_SECURITY_CREDENTIAL)
 
 # ---------------------------------------------------------------------------
 # Encryption at rest
@@ -281,8 +326,12 @@ def simulation_summary() -> dict:
     """Single place to log/display what's real vs simulated at boot."""
     return {
         "payout_thunes": not PAYOUT_SIMULATED,
+        "collection_thunes_accept": THUNES_ACCEPT_CONFIGURED,
         "collection_onafriq": not ONAFRIQ_SIMULATED,
         "collection_daraja": not DARAJA_SIMULATED,
+        "merchant_settlement_daraja_b2c": DARAJA_B2C_CONFIGURED,
+        "webhook_secret_onafriq": bool(ONAFRIQ_WEBHOOK_SECRET),
+        "webhook_secret_momo": bool(MOMO_WEBHOOK_SECRET),
         "sms": not SMS_SIMULATED,
         "encryption_at_rest": ENCRYPTION_ENABLED,
         "mlro_designated": MLRO_DESIGNATED,

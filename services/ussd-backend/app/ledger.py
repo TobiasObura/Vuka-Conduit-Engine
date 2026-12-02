@@ -28,6 +28,9 @@ def get_conn():
 
 def init_db():
     with get_conn() as conn:
+        # WAL lets the dashboard read while the backend writes without
+        # "database is locked" errors.
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS transactions (
@@ -174,6 +177,9 @@ STATUS_COMPLETE = "complete"
 STATUS_FAILED = "failed"
 STATUS_REFUNDED = "refunded"
 STATUS_COMPLIANCE_HOLD = "compliance_hold"
+# Merchant Payment collected, but no automated domestic settlement rail exists
+# for this origin country yet -- needs a manual payout to the merchant.
+STATUS_AWAITING_MERCHANT_SETTLEMENT = "awaiting_merchant_settlement"
 
 
 def new_transaction(
@@ -259,6 +265,35 @@ def update_transaction(tx_id: str, **fields):
     cols = ", ".join(f"{k} = ?" for k in fields)
     with get_conn() as conn:
         conn.execute(f"UPDATE transactions SET {cols} WHERE id = ?", (*fields.values(), tx_id))
+
+
+def transition_transaction(tx_id: str, field: str, allowed_from: tuple, **fields) -> bool:
+    """Atomic compare-and-set: applies `fields` only if `field` currently holds
+    one of `allowed_from` (None in allowed_from matches SQL NULL). Returns True
+    if THIS caller won the transition, False if the row was already moved on
+    by someone else (a duplicate/replayed webhook, a concurrent worker, etc.).
+
+    Every money-moving state change -- confirming a collection, claiming a
+    transaction for payout dispatch, resolving a payout result -- goes through
+    this, so a replayed or concurrent callback can never act twice."""
+    assert field in ("status", "collection_status", "payout_status")
+    if not fields:
+        raise ValueError("transition_transaction needs at least one field to set")
+    fields["updated_at"] = time.time()
+    set_clause = ", ".join(f"{k} = ?" for k in fields)
+    values = [v for v in allowed_from if v is not None]
+    conds = []
+    if values:
+        conds.append(f"{field} IN ({', '.join('?' for _ in values)})")
+    if any(v is None for v in allowed_from):
+        conds.append(f"{field} IS NULL")
+    where = " OR ".join(conds) if conds else "0"
+    with get_conn() as conn:
+        cur = conn.execute(
+            f"UPDATE transactions SET {set_clause} WHERE id = ? AND ({where})",
+            (*fields.values(), tx_id, *values),
+        )
+        return cur.rowcount == 1
 
 
 def get_transaction_by_pending_collection_reference(reference: str) -> dict:

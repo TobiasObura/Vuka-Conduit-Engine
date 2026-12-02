@@ -32,10 +32,27 @@ NETWORK_PROFILES = {
 
 SAFARICOM_CARRIER_NAME = "Safaricom"
 
+# Africa's Talking's USSD sandbox reports networkCode 99999 -- treat it as
+# Safaricom Kenya so the Daraja sandbox path can be exercised end to end.
+_SANDBOX_CODES = {"99999": "639-02"}
+
+
+def _normalize(network_code: str) -> str:
+    """Africa's Talking sends networkCode as plain digits ("63902"); the table
+    above is keyed "MCC-MNC" ("639-02"). Without this the lookup NEVER matched
+    a real request: every sender fell back to Kenya/unknown carrier and
+    Safaricom (and therefore Daraja) was never detected."""
+    code = "".join(ch for ch in str(network_code or "") if ch.isdigit())
+    if code in _SANDBOX_CODES:
+        return _SANDBOX_CODES[code]
+    if len(code) >= 5:
+        return f"{code[:3]}-{code[3:]}"
+    return code
+
 
 def lookup(network_code: str) -> dict:
     """Returns a profile dict, or a safe 'unknown' fallback if the code isn't recognized."""
-    profile = NETWORK_PROFILES.get(network_code)
+    profile = NETWORK_PROFILES.get(_normalize(network_code))
     if profile:
         return profile
     return {"country": None, "currency": None, "carrier": "unknown", "corridor": None}

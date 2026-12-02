@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import auth
 import db
 import whatsapp_alerts
 from crypto_utils import decrypt_phone, mask_phone
@@ -22,12 +23,33 @@ CORRIDORS = ["KENYA", "UGANDA", "TANZANIA", "RWANDA", "GHANA"]
 
 st.title("Vuka Treasury")
 
+CURRENT_USER = auth.require_login()
+
 if not db.db_exists():
     st.warning(
         f"No ledger database found yet at `{db.DB_PATH}`. It's created automatically the first "
         "time the USSD backend runs and processes a transaction."
     )
     st.stop()
+
+pending_merchants = db.get_awaiting_merchant_settlement()
+if pending_merchants:
+    with st.expander(f":orange[{len(pending_merchants)} merchant payment(s) awaiting manual settlement]",
+                     expanded=True):
+        st.caption(
+            "The sender has paid, but there's no automated settlement rail for this country yet. "
+            "Pay the merchant manually, then mark it settled here. Each action is recorded "
+            "against your login."
+        )
+        for row in pending_merchants:
+            merchant = decrypt_phone(row.get("recipient_phone") or "")
+            c1, c2 = st.columns([4, 1])
+            c1.text(f"{row['send_currency']} {row['send_amount']:,.2f} -> {row.get('recipient_name') or '?'} "
+                    f"({mask_phone(merchant)}) -- tx {row['id'][:8]}")
+            ref = c1.text_input("Payout reference", key=f"mref_{row['id']}")
+            if c2.button("Mark settled", key=f"msettle_{row['id']}", disabled=not ref):
+                db.mark_merchant_settled(row["id"], ref, CURRENT_USER)
+                st.rerun()
 
 tab_overview, tab_float, tab_compliance, tab_ai = st.tabs(
     ["Overview", "Float Pools & Margins", "Compliance & AML/KYC", "AI Assistant"]
@@ -214,13 +236,12 @@ with tab_compliance:
                     st.text(f"Recipient: {mask_phone(recipient)}")
                 st.caption(f"Transaction ID: {flag['transaction_id']}")
 
-                resolver = st.text_input("Your name/email", key=f"resolver_{flag['id']}")
                 bcol1, bcol2 = st.columns(2)
-                if bcol1.button("Clear", key=f"clear_{flag['id']}", disabled=not resolver):
-                    db.resolve_flag(flag["id"], "cleared", resolver)
+                if bcol1.button("Clear", key=f"clear_{flag['id']}"):
+                    db.resolve_flag(flag["id"], "cleared", CURRENT_USER)
                     st.rerun()
-                if bcol2.button("Escalate (SAR)", key=f"escalate_{flag['id']}", disabled=not resolver):
-                    db.resolve_flag(flag["id"], "escalated", resolver)
+                if bcol2.button("Escalate (SAR)", key=f"escalate_{flag['id']}"):
+                    db.resolve_flag(flag["id"], "escalated", CURRENT_USER)
                     st.rerun()
 
     st.divider()

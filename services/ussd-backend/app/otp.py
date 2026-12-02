@@ -5,8 +5,9 @@ The code itself is never stored in plaintext -- only its SHA-256 hash goes into
 otp_log, matching the same "never store raw sensitive data" posture as crypto.py.
 """
 import hashlib
+import hmac
 import logging
-import random
+import secrets
 import time
 import uuid
 
@@ -24,7 +25,7 @@ def _hash_code(code: str) -> str:
 
 
 def generate_and_send(tx_id: str, phone_number: str) -> str:
-    code = "".join(random.choices("0123456789", k=OTP_LENGTH))
+    code = "".join(secrets.choice("0123456789") for _ in range(OTP_LENGTH))
     now = time.time()
 
     with ledger.get_conn() as conn:
@@ -85,7 +86,7 @@ def verify(tx_id: str, submitted_code: str) -> bool:
     with ledger.get_conn() as conn:
         conn.execute("UPDATE otp_log SET attempts = attempts + 1 WHERE id = ?", (row["id"],))
 
-    if _hash_code(submitted_code) != row["code_hash"]:
+    if not hmac.compare_digest(_hash_code(submitted_code), row["code_hash"]):
         return False
 
     with ledger.get_conn() as conn:

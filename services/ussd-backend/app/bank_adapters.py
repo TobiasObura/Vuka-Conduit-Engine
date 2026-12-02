@@ -39,10 +39,12 @@ def _sign(signing_secret: str, body: dict) -> str:
 
 
 def dispatch_payout(tx_id: str, corridor: str, recipient_phone: str, recipient_name: str,
-                     payout_amount: float, payout_currency: str) -> dict:
+                     payout_amount: float, payout_currency: str, sender_phone: str = None,
+                     origin_corridor: str = None) -> dict:
     if config.THUNES_CONFIGURED:
         result = thunes_payout.dispatch_payout(
-            tx_id, corridor, recipient_phone, recipient_name, payout_amount, payout_currency
+            tx_id, corridor, recipient_phone, recipient_name, payout_amount, payout_currency,
+            sender_phone=sender_phone, origin_corridor=origin_corridor,
         )
         if result["status"] == "failed" and config.RAFIKI_CONFIGURED:
             logger.warning(
